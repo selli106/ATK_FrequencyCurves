@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import tkinter as tk
 from tkinter import ttk, messagebox
+import threading
 import matplotlib
 matplotlib.use('TkAgg')
 import matplotlib.pyplot as plt
@@ -151,7 +152,7 @@ def run_matcher(src_tuple, tgt_tuple, show_plot=True):
     # Load curves from master CSV
     def get_curve(mic_tuple):
         brand, model, s3id = mic_tuple
-        df = pd.read_csv(MASTER_CSV)
+        df = get_master_df()
         mic_df = df[(df['brand'] == brand) & (df['model'] == model) & (df['S3 ID'] == s3id)]
         freqs = mic_df['frequency_hz'].values
         dbs = mic_df['db'].values
@@ -241,12 +242,21 @@ def run_matcher(src_tuple, tgt_tuple, show_plot=True):
         plt.xscale('log')
         plt.legend()
         plt.show()
+    return base + ".efx", base + ".chn"
 
 
 MASTER_CSV = 'Master_Microphone_Frequency_Data.csv'
+_MASTER_DF_CACHE = None
+
+
+def get_master_df():
+    global _MASTER_DF_CACHE
+    if _MASTER_DF_CACHE is None:
+        _MASTER_DF_CACHE = pd.read_csv(MASTER_CSV)
+    return _MASTER_DF_CACHE
 
 def get_mic_list():
-    df = pd.read_csv(MASTER_CSV)
+    df = get_master_df()
     # Drop duplicates for unique mics
     mics = df[['brand', 'model', 'S3 ID']].drop_duplicates()
     # Return as list of tuples
@@ -258,14 +268,14 @@ def display_name(mic_tuple):
 
 def load_curve(mic_tuple):
     brand, model, s3id = mic_tuple
-    df = pd.read_csv(MASTER_CSV)
+    df = get_master_df()
     mic_df = df[(df['brand'] == brand) & (df['model'] == model) & (df['S3 ID'] == s3id)]
     freqs = mic_df['frequency_hz'].values
     dbs = mic_df['db'].values
     return np.array(freqs), np.array(dbs)
 
-def fetch_mic_image(mic_tuple):
-    """Fetch mic photo from ATK S3 using S3 ID."""
+def fetch_mic_image_data(mic_tuple):
+    """Fetch mic photo from ATK S3 using S3 ID as PIL image."""
     brand, model, s3id = mic_tuple
     if not s3id or not isinstance(s3id, str):
         return None
@@ -275,8 +285,8 @@ def fetch_mic_image(mic_tuple):
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = resp.read()
         img = Image.open(BytesIO(data)).convert('RGBA')
-        img.thumbnail((60, 100), Image.LANCZOS)
-        return ImageTk.PhotoImage(img)
+        img.thumbnail((60, 100))
+        return img
     except Exception:
         return None
 
@@ -307,6 +317,13 @@ class MicMatcherGUI(tk.Tk):
 
         self._src_img = None
         self._tgt_img = None
+        self._all_mics = []
+        self._src_items = []
+        self._tgt_items = []
+        self._image_cache = {}
+        self._slot_images = {}
+        self._pending_image_token = {}
+        self._is_busy = False
 
         self._build_ui()
         self._refresh_files()
@@ -346,6 +363,12 @@ class MicMatcherGUI(tk.Tk):
                  fg=ACCENT, bg=PANEL).pack(anchor='w', padx=16, pady=(20, 4))
 
         self.src_var = tk.StringVar()
+        self.src_filter_var = tk.StringVar()
+        src_filter = tk.Entry(parent, textvariable=self.src_filter_var, font=FONT_STATUS,
+                      bg=BG, fg=TEXT, insertbackground=TEXT, relief='flat')
+        src_filter.pack(fill='x', padx=16, pady=(0, 4))
+        self.src_filter_var.trace_add('write', lambda *_: self._apply_filters())
+
         self.src_listbox, src_frame = self._make_listbox(parent)
         src_frame.pack(fill='x', padx=16)
         self.src_listbox.bind('<<ListboxSelect>>', self._on_src_select)
@@ -361,6 +384,12 @@ class MicMatcherGUI(tk.Tk):
                  fg=ACCENT2, bg=PANEL).pack(anchor='w', padx=16, pady=(10, 4))
 
         self.tgt_var = tk.StringVar()
+        self.tgt_filter_var = tk.StringVar()
+        tgt_filter = tk.Entry(parent, textvariable=self.tgt_filter_var, font=FONT_STATUS,
+                      bg=BG, fg=TEXT, insertbackground=TEXT, relief='flat')
+        tgt_filter.pack(fill='x', padx=16, pady=(0, 4))
+        self.tgt_filter_var.trace_add('write', lambda *_: self._apply_filters())
+
         self.tgt_listbox, tgt_frame = self._make_listbox(parent)
         tgt_frame.pack(fill='x', padx=16)
         self.tgt_listbox.bind('<<ListboxSelect>>', self._on_tgt_select)
@@ -454,77 +483,123 @@ class MicMatcherGUI(tk.Tk):
     # ── Data helpers ───────────────────────────────────────────────────────────
 
     def _refresh_files(self):
-        mics = get_mic_list()
-        display_map = {display_name(m).strip().lower(): m for m in mics}
-        self._display_map = display_map
-        for lb in (self.src_listbox, self.tgt_listbox):
-            lb.delete(0, 'end')
-            for m in mics:
-                lb.insert('end', display_name(m).strip())
-        self._set_status(f"{len(mics)} microphones found")
+        try:
+            mics = get_mic_list()
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not load mic list: {e}")
+            return
+        self._all_mics = sorted(mics, key=lambda m: (str(m[0]).lower(), str(m[1]).lower(), str(m[2]).lower()))
+        self._apply_filters()
+        self._set_status(f"{len(self._all_mics)} microphones found")
+
+    def _list_label(self, mic_tuple):
+        brand, model, s3id = mic_tuple
+        short_id = s3id[-6:] if isinstance(s3id, str) and len(s3id) >= 6 else s3id
+        return f"{brand} {model}  [{short_id}]"
+
+    def _filter_mics(self, query):
+        q = (query or '').strip().lower()
+        if not q:
+            return list(self._all_mics)
+        return [m for m in self._all_mics if q in display_name(m).lower() or q in str(m[2]).lower()]
+
+    def _apply_filters(self):
+        self._src_items = self._filter_mics(self.src_filter_var.get())
+        self._tgt_items = self._filter_mics(self.tgt_filter_var.get())
+
+        self.src_listbox.delete(0, 'end')
+        for m in self._src_items:
+            self.src_listbox.insert('end', self._list_label(m))
+
+        self.tgt_listbox.delete(0, 'end')
+        for m in self._tgt_items:
+            self.tgt_listbox.insert('end', self._list_label(m))
 
     def _selected_file(self, lb):
         """Return the mic tuple for the currently selected listbox item."""
         sel = lb.curselection()
         if not sel:
             return None
-        label = lb.get(sel[0]).strip().lower()
-        return self._display_map.get(label)
+        idx = sel[0]
+        items = self._src_items if lb is self.src_listbox else self._tgt_items
+        if idx < 0 or idx >= len(items):
+            return None
+        return items[idx]
 
     def _on_src_select(self, event):
         f = self._selected_file(self.src_listbox)
         if f:
-            self.src_var.set(f)
+            self.src_var.set(display_name(f))
             self._load_side_panel_image(f, 'src')
 
     def _on_tgt_select(self, event):
         f = self._selected_file(self.tgt_listbox)
         if f:
-            self.tgt_var.set(f)
+            self.tgt_var.set(display_name(f))
             self._load_side_panel_image(f, 'tgt')
+
+    def _request_image(self, mic_tuple, slot, widget, loading_text='loading...', empty_text='no image'):
+        if not mic_tuple:
+            widget.config(image='', text=empty_text)
+            self._slot_images[slot] = None
+            return
+
+        s3id = mic_tuple[2]
+        if s3id in self._image_cache:
+            photo = self._image_cache[s3id]
+            widget.config(image=photo, text='')
+            self._slot_images[slot] = photo
+            return
+
+        self._pending_image_token[slot] = s3id
+        widget.config(image='', text=loading_text)
+
+        def worker():
+            pil_img = fetch_mic_image_data(mic_tuple)
+            self.after(0, lambda: self._apply_loaded_image(slot, widget, s3id, pil_img, empty_text))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_loaded_image(self, slot, widget, s3id, pil_img, empty_text):
+        if self._pending_image_token.get(slot) != s3id:
+            return
+        if pil_img is None:
+            widget.config(image='', text=empty_text)
+            self._slot_images[slot] = None
+            return
+        photo = ImageTk.PhotoImage(pil_img)
+        self._image_cache[s3id] = photo
+        self._slot_images[slot] = photo
+        widget.config(image=photo, text='')
 
     def _load_side_panel_image(self, csv_name, which):
         self._set_status(f"fetching image for {display_name(csv_name)}…")
-        self.update_idletasks()
-        img = fetch_mic_image(csv_name)
         if which == 'src':
-            self._src_img = img
-            lbl_side = self.src_img_lbl
+            self._request_image(csv_name, 'side_src', self.src_img_lbl)
         else:
-            self._tgt_img = img
-            lbl_side = self.tgt_img_lbl
-
-        if img:
-            lbl_side.config(image=img, text="")
-        else:
-            lbl_side.config(image='', text="no image")
+            self._request_image(csv_name, 'side_tgt', self.tgt_img_lbl)
         self._set_status("ready")
 
     # ── Plot ───────────────────────────────────────────────────────────────────
 
     def _plot_curves(self):
+        if self._is_busy:
+            return
+
         src = self._selected_file(self.src_listbox)
         tgt = self._selected_file(self.tgt_listbox)
         if not src and not tgt:
             messagebox.showerror("Error", "Select at least one microphone.")
             return
 
+        self._set_busy(True, "plotting curves...")
+
         self.ax.clear()
         self._style_axes()
 
         # Update plot strip images
-        src_img = fetch_mic_image(src) if src else None
-        tgt_img = fetch_mic_image(tgt) if tgt else None
-        if src_img:
-            self.src_plot_img.config(image=src_img, text="")
-            self.src_plot_img.image = src_img
-        else:
-            self.src_plot_img.config(image='', text="no image")
-        if tgt_img:
-            self.tgt_plot_img.config(image=tgt_img, text="")
-            self.tgt_plot_img.image = tgt_img
-        else:
-            self.tgt_plot_img.config(image='', text="no image")
+        self._request_image(src, 'plot_src', self.src_plot_img)
+        self._request_image(tgt, 'plot_tgt', self.tgt_plot_img)
 
         plotted = False
         if src:
@@ -543,32 +618,55 @@ class MicMatcherGUI(tk.Tk):
                 plotted = True
 
         if plotted:
-            leg = self.ax.legend(fontsize=7, facecolor=PANEL,
-                                  edgecolor=BORDER, labelcolor=TEXT,
-                                  framealpha=0.9)
+            self.ax.legend(fontsize=7, facecolor=PANEL,
+                           edgecolor=BORDER, labelcolor=TEXT,
+                           framealpha=0.9)
         self.canvas.draw()
-        self._set_status("curves plotted")
+        self._set_busy(False, "curves plotted")
 
     # ── Match ──────────────────────────────────────────────────────────────────
 
     def _run_match(self):
-        src_label = self.src_listbox.get(self.src_listbox.curselection()) if self.src_listbox.curselection() else None
-        tgt_label = self.tgt_listbox.get(self.tgt_listbox.curselection()) if self.tgt_listbox.curselection() else None
-        if not src_label or not tgt_label:
+        if self._is_busy:
+            return
+
+        src_tuple = self._selected_file(self.src_listbox)
+        tgt_tuple = self._selected_file(self.tgt_listbox)
+        if not src_tuple or not tgt_tuple:
             messagebox.showerror("Error", "Select both source and target mics.")
             return
-        src_tuple = self._display_map.get(src_label.strip().lower())
-        tgt_tuple = self._display_map.get(tgt_label.strip().lower())
-        if not src_tuple or not tgt_tuple:
-            messagebox.showerror("Error", "Could not find selected mic data.")
+
+        self._set_busy(True, "running match...")
+
+        def worker():
+            try:
+                efx_path, chn_path = run_matcher(src_tuple, tgt_tuple, show_plot=False)
+                self.after(0, lambda: self._on_match_complete(src_tuple, tgt_tuple, efx_path, chn_path, None))
+            except Exception as err:
+                self.after(0, lambda: self._on_match_complete(src_tuple, tgt_tuple, None, None, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_match_complete(self, src_tuple, tgt_tuple, efx_path, chn_path, err):
+        if err is not None:
+            self._set_busy(False, "ready")
+            messagebox.showerror("Error", str(err))
             return
-        try:
-            run_matcher(src_tuple, tgt_tuple, show_plot=True)
-            src_disp = display_name(src_tuple)
-            tgt_disp = display_name(tgt_tuple)
-            messagebox.showinfo("Done", f"Match complete:\n{src_disp}  →  {tgt_disp}")
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
+
+        src_disp = display_name(src_tuple)
+        tgt_disp = display_name(tgt_tuple)
+        self._set_busy(False, "match complete")
+        messagebox.showinfo(
+            "Done",
+            f"Match complete:\n{src_disp}  ->  {tgt_disp}\n\nWritten:\n{efx_path}\n{chn_path}"
+        )
+
+    def _set_busy(self, busy, status):
+        self._is_busy = busy
+        state = 'disabled' if busy else 'normal'
+        self.plot_btn.config(state=state)
+        self.match_btn.config(state=state)
+        self._set_status(status)
 
     def _set_status(self, msg):
         self.status_lbl.config(text=msg)

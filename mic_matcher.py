@@ -100,7 +100,7 @@ def format_freq(f):
     return f"{int(f)}"
 
 def main(src=None, tgt=None, show_plot=False):
-    DATA_DIR = '.'
+    DATA_DIR = 'microphone_curves'
     PREAMP_GAIN = "+0.0"
     PREAMP_PHANTOM = "OFF"
     PREAMP_OTHER = "0"

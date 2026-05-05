@@ -22,7 +22,7 @@ import re
 import math
 import matplotlib.pyplot as plt
 
-DATA_DIR = '.'
+DATA_DIR = 'microphone_curves'
 
 PREAMP_GAIN = "+0.0"
 PREAMP_PHANTOM = "OFF"

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atk-frequencycurves"
+version = "0.1.0"
+description = "Mic frequency-curve matching tools and GUI launcher"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "pandas>=2.0",
+  "matplotlib>=3.8",
+  "Pillow>=10.0"
+]
+
+[project.scripts]
+atk-frequencycurves = "atkfc_app.cli:main"
+
+[tool.setuptools]
+packages = ["atkfc_app"]

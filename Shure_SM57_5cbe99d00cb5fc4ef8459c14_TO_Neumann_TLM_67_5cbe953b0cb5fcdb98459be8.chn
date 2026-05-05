@@ -1,8 +1,0 @@
-#4.0#
-/preamp +0.0 OFF OFF 80 0
-/eq ON
-/ha hpf ON 80
-/eq/1 LShv 120 7.09 0.7
-/eq/2 PEQ 62 6.68 4
-/eq/3 PEQ 5.54k -4.64 2
-/eq/4 PEQ 1.94k 1.01 2
