@@ -1,6 +1,6 @@
 # ATK_FrequencyCurves
 
-ATK_FrequencyCurves generates EQ correction profiles to approximate one microphone's frequency response from another. It can export both .efx (GEQ2) and .chn (PEQ) artifacts and includes a GUI for interactive selection.
+ATK_FrequencyCurves generates EQ correction profiles to approximate one microphone's frequency response from another. It exports .CHN EQ curves and .efx EQ files for Midas M32 and Behringer X32 mixers, and includes a GUI for interactive selection.
 
 ## Quickstart (first 2 minutes)
 
@@ -85,8 +85,8 @@ Units:
 
 For each match run, outputs are written to the selected output directory (default: out):
 
-- <source>_TO_<target>.efx
-- <source>_TO_<target>.chn
+- <source>_TO_<target>.efx (EQ file for Midas M32/X32 workflows)
+- <source>_TO_<target>.chn (EQ curve file for Midas M32/X32 workflows)
 - optional: <source>_TO_<target>.png when --plot is used
 
 ## Example assets
